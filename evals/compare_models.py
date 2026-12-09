@@ -12,7 +12,7 @@ MODELS: list[str] = [
     "microsoft/phi-4",
     "qwen/qwen3.5-9b",
 ]
-RUNS_PER_MODEL = 1
+RUNS_PER_MODEL = 3
 RESULTS_DIR = EVALS_DIR / "results"
 
 

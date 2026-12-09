@@ -4,12 +4,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from football_sql.model import DEFAULT_MODEL, LLMReply
-from football_sql.sql_gen import question_to_sql
+from football_sql.model import DEFAULT_MODEL
+from football_sql.sql_gen import SQLAnswer, answer_question
 
 EVALS_DIR = Path(__file__).parent
 CASES_PATH = EVALS_DIR / "cases.jsonl"
 DB_PATH = EVALS_DIR.parent / "src" / "football_sql" / "football.db"
+NO_ANSWER_LABEL = "<refused>"
 
 
 @dataclass
@@ -25,10 +26,12 @@ class CaseResult:
     cost: float
     token_in: int
     token_out: int
+    attempts: int
+    refused: bool
 
 
 def collect_cases(path: Path) -> list[dict]:
-    """Read a jsonl file with questions and gold SQL."""
+    """Read a jsonl file with questions and gold SQL (null = model must refuse)."""
     with open(path, encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 
@@ -41,36 +44,47 @@ def normalize(rows: list[tuple]) -> list[tuple]:
     return sorted(rounded, key=repr)
 
 
+def is_correct(answer: SQLAnswer, gold_rows: list[tuple] | None) -> bool:
+    """Gold None means the right answer is a refusal; otherwise rows must match."""
+    if gold_rows is None:
+        return answer.refused
+    if answer.refused or answer.error:
+        return False
+    return normalize(answer.rows) == normalize(gold_rows)
+
+
 def eval_case(conn: sqlite3.Connection, case: dict, model: str) -> CaseResult:
-    """Run one case: generate SQL, execute it and compare with the gold result."""
+    """Run one case through answer_question and compare with the gold result."""
     start = time.perf_counter()
-    model_sql, error, ok = "", "", False
-    gold_rows: list[tuple] = []
-    model_rows: list[tuple] = []
-    llm_reply = LLMReply()
+    gold_sql: str | None = case["gold_sql"]
+    gold_rows = conn.execute(gold_sql).fetchall() if gold_sql else None
+    answer = SQLAnswer(sql="", rows=[], attempts=0, token_in=0, token_out=0, cost=0.0)
     try:
-        gold_rows = conn.execute(case["gold_sql"]).fetchall()
-        llm_reply = question_to_sql(case["question"], model)
-        model_sql = llm_reply.text
-        model_rows = conn.execute(model_sql).fetchall()
-        ok = normalize(model_rows) == normalize(gold_rows)
+        answer = answer_question(conn, case["question"], model)
     except Exception as e:  # API errors too: one bad case must not stop the run
-        error = f"{type(e).__name__}: {e}"
+        answer.error = f"{type(e).__name__}: {e}"
+    ok = is_correct(answer, gold_rows)
     seconds = round(time.perf_counter() - start, 2)
-    status = "OK  " if ok else ("ERR " if error else "FAIL")
-    print(f"  {model} [{case['id']}] {status} {seconds}s", flush=True)
+
+    status = "OK  " if ok else ("ERR " if answer.error else "FAIL")
+    print(
+        f"  {model} [{case['id']}] {status} {seconds}s try={answer.attempts}",
+        flush=True,
+    )
     return CaseResult(
         id=case["id"],
         question=case["question"],
-        model_sql=model_sql,
+        model_sql=answer.sql,
         ok=ok,
-        error=error,
-        expected=repr(gold_rows[:3]),
-        got=repr(model_rows[:3]),
+        error=answer.error or "",
+        expected=NO_ANSWER_LABEL if gold_rows is None else repr(gold_rows[:3]),
+        got=NO_ANSWER_LABEL if answer.refused else repr(answer.rows[:3]),
         seconds=seconds,
-        cost=llm_reply.cost,
-        token_in=llm_reply.token_in,
-        token_out=llm_reply.token_out,
+        cost=answer.cost,
+        token_in=answer.token_in,
+        token_out=answer.token_out,
+        attempts=answer.attempts,
+        refused=answer.refused,
     )
 
 
@@ -94,7 +108,9 @@ def print_report(results: list[CaseResult]) -> None:
             print(f"     expected: {r.expected}")
             print(f"     got:      {r.got}")
     passed = sum(r.ok for r in results)
+    retried = sum(r.attempts > 1 for r in results)
     print(f"\nTotal: {passed}/{len(results)} = {passed / len(results):.0%}")
+    print(f"Needed a retry: {retried}")
 
 
 if __name__ == "__main__":
